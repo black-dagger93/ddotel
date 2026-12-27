@@ -1,0 +1,38 @@
+apiVersion: datadoghq.com/v2alpha1
+kind: DatadogAgent
+metadata:
+  name: datadog
+spec:
+  global:
+    clusterName: yltest
+    site: datadoghq.eu
+    # Rollback: turn the pod label "geo" into the container tag "geo"
+    # (uncomment together with "geo: sea" under podLabels in each chart,
+    # and comment out "tags" below)
+    # kubernetesResourcesLabelsAsTags:
+    #   pods:
+    #     geo: geo
+    # Cluster-wide host tag, used as an APM primary tag
+    tags:
+      - geo:sea
+    credentials:
+      apiSecret:
+        secretName: datadog-secret
+        keyName: api-key
+  override:
+    nodeAgent:
+      env:
+        # Accept logs on the OTLP receiver (no operator field for this)
+        - name: DD_OTLP_CONFIG_LOGS_ENABLED
+          value: "true"
+  features:
+    logCollection:
+      enabled: true
+      containerCollectAll: false
+    otlp:
+      receiver:
+        protocols:
+          grpc:
+            enabled: true    # port 4317
+          http:
+            enabled: true    # port 4318

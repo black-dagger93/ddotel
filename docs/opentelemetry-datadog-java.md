@@ -1,6 +1,6 @@
 # OpenTelemetry with Datadog: Java
 
-Before you start, the platform team must have set up the Datadog Agent, and you need to know how apps reach it. Both are in the [prerequisites](opentelemetry-datadog-prereq.md), along with how to use `geo` as a primary tag.
+Before you start, the platform team must have set up the Datadog Agent, and you need to know how apps reach it. Both are in the [prerequisites](0-prereq-opentelemetry-datadog.md), along with how to use `geo` as a primary tag.
 
 ## What has been verified
 

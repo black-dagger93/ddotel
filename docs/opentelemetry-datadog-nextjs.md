@@ -1,161 +1,24 @@
-# OpenTelemetry with Datadog: Java and Next.js on Kubernetes
+# OpenTelemetry with Datadog: Next.js
 
-Applications are instrumented with OpenTelemetry and send traces, metrics and logs over OTLP to the Datadog Agent on their own node.
-
-```
-app (OTel SDK/agent) --OTLP--> Datadog Agent (same node) --> Datadog
-```
+Before you start, the platform team must have set up the Datadog Agent, and you need to know how apps reach it. Both are in the [prerequisites](opentelemetry-datadog-prereq.md), along with how to use `geo` as a primary tag.
 
 ## What has been verified
 
 | Part | Status |
 |---|---|
-| Java: traces, metrics, logs through Agent OTLP on a test cluster (Spring Boot 4.2, Java 25) | Verified |
-| `geo` host tag and primary tag filtering with the Java setup | Verified |
-| Next.js 16.4: traces, metrics, logs over OTLP/gRPC | Verified locally only: the standalone build loads the exporters and sends to a closed port, and the export errors appear in the logs |
-| Next.js over gRPC with a real Datadog Agent, including `geo` | Not tested |
-| Browser RUM section | Not tested |
+| Next.js 16.4: traces, metrics, logs over OTLP/gRPC | Verified |
+| Next.js over gRPC with a real Datadog Agent on Kubernetes, including `geo` | Verified |
+| [Browser RUM](#browser-optional) | Not tested |
 
-## 1. Datadog Agent (platform team)
-
-Using the Datadog Operator:
-
-```yaml
-apiVersion: datadoghq.com/v2alpha1
-kind: DatadogAgent
-metadata:
-  name: datadog
-spec:
-  global:
-    clusterName: <cluster-name>
-    site: datadoghq.eu
-    tags:
-      - geo:<geo>              # host tag, used as an APM primary tag
-    credentials:
-      apiSecret:
-        secretName: datadog-secret
-        keyName: api-key
-  override:
-    nodeAgent:
-      env:
-        - name: DD_OTLP_CONFIG_LOGS_ENABLED   # accept OTLP logs
-          value: "true"
-  features:
-    logCollection:
-      enabled: true
-      containerCollectAll: false
-    otlp:
-      receiver:
-        protocols:
-          grpc:
-            enabled: true      # 4317
-          http:
-            enabled: true      # 4318
-```
-
-### How apps reach the Agent
-
-Data **must go to the Agent on the same node**, or it can be assigned to the wrong host. Use one of:
-
-| Method | App endpoint | Requirement |
-|---|---|---|
-| Node IP | `http://$(NODE_IP):4317` | The OTLP port is exposed as a host port (`hostPortConfig` under each protocol) |
-| Agent Service | `http://datadog-agent.<namespace>.svc.cluster.local:4317` | The Service has `internalTrafficPolicy: Local` |
-
-Port 4317 is gRPC and 4318 is HTTP. **Production clusters only allow gRPC to the Agent**, so apps use 4317 with `OTEL_EXPORTER_OTLP_PROTOCOL=grpc`. A mismatched port and protocol fails at connection time. Check that network policies allow the traffic.
-
-Keep the `http://` scheme in the endpoint: with gRPC it means plaintext (no TLS), which is what the node-local Agent expects.
-
-## 2. Java
-
-No code changes are needed for traces, metrics or logs from supported libraries (Spring MVC, `RestClient`, Logback and others).
-
-### Dockerfile
-
-```dockerfile
-# Build natively; the jar runs on any architecture
-FROM --platform=$BUILDPLATFORM eclipse-temurin:25-jdk AS build
-WORKDIR /app
-COPY .mvn .mvn
-COPY mvnw pom.xml ./
-COPY src src
-RUN ./mvnw -B -q package -DskipTests
-
-FROM eclipse-temurin:25-jre
-WORKDIR /app
-ARG OTEL_AGENT_VERSION=2.34.0
-ADD --chmod=644 https://github.com/open-telemetry/opentelemetry-java-instrumentation/releases/download/v${OTEL_AGENT_VERSION}/opentelemetry-javaagent.jar opentelemetry-javaagent.jar
-COPY --from=build /app/target/*.jar app.jar
-USER 1000
-ENTRYPOINT ["java", "-javaagent:/app/opentelemetry-javaagent.jar", "-jar", "app.jar"]
-```
-
-Pin the agent version, and verify its checksum for production builds.
-
-### Deployment environment
-
-Order matters: a variable must be defined before another references it with `$(...)`.
-
-```yaml
-env:
-  - name: NODE_IP
-    valueFrom:
-      fieldRef:
-        fieldPath: status.hostIP
-  - name: POD_UID
-    valueFrom:
-      fieldRef:
-        fieldPath: metadata.uid
-  - name: OTEL_SERVICE_NAME
-    value: <service>
-  - name: OTEL_EXPORTER_OTLP_ENDPOINT
-    value: http://$(NODE_IP):4317
-  - name: OTEL_EXPORTER_OTLP_PROTOCOL
-    value: grpc
-  - name: OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE
-    value: delta
-  # Traces and metrics default to "otlp"; logs set explicitly for clarity
-  - name: OTEL_LOGS_EXPORTER
-    value: otlp
-  # Required for host tags such as geo: don't report the pod name as host.name
-  - name: OTEL_JAVA_DISABLED_RESOURCE_PROVIDERS
-    value: io.opentelemetry.instrumentation.resources.HostResourceProvider
-  # Do not add k8s.node.name: it overrides the Agent's hostname
-  - name: OTEL_RESOURCE_ATTRIBUTES
-    value: deployment.environment.name=<env>,service.version=<image-tag>,k8s.pod.uid=$(POD_UID)
-```
-
-Also set these pod labels, matching the values above:
-
-```yaml
-tags.datadoghq.com/env: <env>
-tags.datadoghq.com/service: <service>
-tags.datadoghq.com/version: "<image-tag>"
-```
-
-### Health probes (Spring Boot)
-
-Add `spring-boot-starter-actuator` and probe `/actuator/health/liveness` and `/actuator/health/readiness`. To hide probe traces in searches: `!resource_name:"GET /actuator/health/**"`.
-
-### Logs
-
-The Java agent exports Logback and Log4j logs over OTLP with trace context, so logs link to traces. For readable JSON in `kubectl logs` (optional):
-
-```properties
-logging.structured.format.console=logstash
-```
-
-If you collect stdout instead, set `OTEL_LOGS_EXPORTER=none` and add the pod annotation `ad.datadoghq.com/<container>.logs: '[{"source":"java","service":"<service>"}]'`. Don't do both, or logs are duplicated.
-
-## 3. Next.js (server side)
+## Overview
 
 Tested with Next.js 16.4 (Turbopack), `@opentelemetry/sdk-node` 0.301.2 and the OTLP/gRPC exporters 0.301.2. Reference app: `ddotelcaller`.
 
 If the app already uses `dd-trace`, remove it first. Don't run two tracers.
 
-Most of this section is Next.js plumbing, not OpenTelemetry. The SDK setup in `instrumentation.node.ts` is ordinary OTel. The rest exists because Next.js bundles server code, and the gRPC exporter and the instrumentation hooks don't survive bundling.
+Most of this guide is Next.js plumbing, not OpenTelemetry. The SDK setup in `instrumentation.node.ts` is ordinary OTel. The rest exists because Next.js bundles server code, and the gRPC exporter and the instrumentation hooks don't survive bundling.
 
-### Install
+## Install
 
 ```bash
 npm install @opentelemetry/api @opentelemetry/sdk-node \
@@ -167,9 +30,9 @@ npm install @opentelemetry/api @opentelemetry/sdk-node \
   @opentelemetry/instrumentation-runtime-node
 ```
 
-Use the same version for all `0.x` OTel packages.
+Keep `sdk-node` and the three OTLP exporters on the same version. The `instrumentation-*` packages have their own version numbers, so don't try to match those.
 
-### `next.config.ts`
+## `next.config.ts`
 
 Keep the whole OTel/gRPC chain out of the bundle. Standalone tracing then copies each package into `.next/standalone/node_modules` whole.
 
@@ -208,7 +71,7 @@ export default nextConfig;
 - Set `outputFileTracingRoot` only in a monorepo, pointing at the folder with the shared `node_modules`. In a single-app repo it moves `server.js` deeper into `.next/standalone`, and the Dockerfile's `node server.js` no longer finds it.
 - Keep only one config file. If both `next.config.js` and `next.config.ts` exist, Next.js uses the `.js` one.
 
-### `instrumentation.ts`
+## `instrumentation.ts`
 
 In the project root, or in `src/` if the app uses `src/`.
 
@@ -228,7 +91,7 @@ export async function register() {
 }
 ```
 
-### `instrumentation.node.ts`
+## `instrumentation.node.ts`
 
 ```ts
 import { Attributes, Context, DiagConsoleLogger, DiagLogLevel, SpanKind, diag, trace } from "@opentelemetry/api";
@@ -305,7 +168,7 @@ Why these choices:
 - **Outgoing `fetch()`:** `UndiciInstrumentation` creates the client spans and sends `traceparent`, so downstream services join the same trace. Set `NEXT_OTEL_FETCH_DISABLED=1` (see below) to avoid a second span from Next.js's own fetch tracing.
 - **Sampler:** without it, every JS/CSS chunk and image request becomes its own trace.
 
-### Logging
+## Logging
 
 Only records emitted through the OTel Logs API are exported. `console.log` goes to stdout only. A small wrapper writes both, and the SDK attaches the current trace and span IDs:
 
@@ -320,7 +183,7 @@ function write(level: "INFO" | "ERROR", message: string) {
 
 Since the records go over OTLP, don't also collect the container's stdout, or logs are duplicated.
 
-### Dockerfile (runtime stage)
+## Dockerfile (runtime stage)
 
 For an app at the repository root. Monorepos have a different standalone path.
 
@@ -337,30 +200,50 @@ CMD ["node", "server.js"]
 
 To check an image, run `node -e 'require("@grpc/grpc-js")'` inside it. `Cannot find module` means the OTel/gRPC packages weren't copied whole.
 
-### Deployment environment
+## Deployment environment
 
-Use the Java block above, with these differences:
+Order matters: a variable must be defined before another references it with `$(...)`.
 
-- Replace `OTEL_JAVA_DISABLED_RESOURCE_PROVIDERS` with:
-  ```yaml
-  # Same purpose: leave out the host detector so host.name isn't sent
+```yaml
+env:
+  - name: POD_UID
+    valueFrom:
+      fieldRef:
+        fieldPath: metadata.uid
+  - name: OTEL_SERVICE_NAME
+    value: <service>
+  - name: OTEL_EXPORTER_OTLP_ENDPOINT
+    # <namespace> is where the Datadog Agent runs
+    value: http://datadog-agent.<namespace>.svc.cluster.local:4317
+  - name: OTEL_EXPORTER_OTLP_PROTOCOL
+    value: grpc
+  - name: OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE
+    value: delta
+  # Required for host tags such as geo: leave out the host detector so host.name isn't sent
   - name: OTEL_NODE_RESOURCE_DETECTORS
     value: env,process
-  ```
-- Leave out `OTEL_LOGS_EXPORTER`: the exporters are set in code.
-- Add:
-  ```yaml
+  # Do not add k8s.node.name: it overrides the Agent's hostname
+  - name: OTEL_RESOURCE_ATTRIBUTES
+    value: deployment.environment.name=<env>,service.version=<image-tag>,k8s.pod.uid=$(POD_UID)
   # fetch() is traced by the undici instrumentation; avoid a duplicate span
   - name: NEXT_OTEL_FETCH_DISABLED
     value: "1"
   # Optional: SDK diagnostics in the pod logs (default warn)
   - name: OTEL_LOG_LEVEL
     value: warn
-  ```
+```
 
-Locally, limiting the detectors removed `host.name` while traces, metrics and logs were still sent. Verify the resulting host and `geo` tag in Datadog.
+Don't set `OTEL_LOGS_EXPORTER`: the exporters are set in code.
 
-## 4. Next.js browser (optional)
+Also set these pod labels, matching the values above:
+
+```yaml
+tags.datadoghq.com/env: <env>
+tags.datadoghq.com/service: <service>
+tags.datadoghq.com/version: "<image-tag>"
+```
+
+## Browser (optional)
 
 Browser monitoring uses Datadog RUM, which is not OpenTelemetry. To connect browser requests to backend traces, configure `@datadog/browser-rum` to send W3C headers (option names are for recent major versions; check the docs for yours):
 
@@ -380,21 +263,7 @@ datadogRum.init({
 
 Cross-origin APIs must allow the `traceparent` and `tracestate` headers in CORS.
 
-## 5. Geo as a primary tag
-
-1. A primary tag must be a **host or container tag**. Setting `geo` in the app's resource attributes or `DD_TAGS` is not enough: in testing it was only searchable as `@geo`.
-2. The platform team sets `geo:<geo>` as a host tag on the Agent (section 1).
-3. The app's data must resolve to the Agent's hostname, often `<node>-<cluster>`:
-
-| App sends | Datadog host | `geo` applies |
-|---|---|---|
-| `host.name` = pod name | the pod | No |
-| `k8s.node.name`, no cluster name | `<node>` | No, if the Agent's host is `<node>-<cluster>` |
-| Neither | the Agent's hostname | Yes |
-
-4. An organization admin adds `geo` as an additional primary tag in **APM Settings**. Allow up to two hours.
-
-## 6. Verify
+## Verify
 
 1. Deploy with a unique image tag and send requests.
 2. In Trace Explorer, check a new trace: service, `env`, `version`, and a host that is the **node's** Agent hostname.
@@ -402,20 +271,14 @@ Cross-origin APIs must allow the `traceparent` and `tracestate` headers in CORS.
 4. Open a log from the trace to confirm correlation.
 5. Check the metrics and the `geo` selector in APM.
 
-## 7. Troubleshooting
+## Troubleshooting
 
 | Symptom | Check |
 |---|---|
 | Nothing arrives | Endpoint, port and protocol match; network policy; OTLP enabled on the Agent |
-| Traces but no logs | `DD_OTLP_CONFIG_LOGS_ENABLED`, `logCollection.enabled`, `OTEL_LOGS_EXPORTER=otlp` |
+| Traces but no logs | `DD_OTLP_CONFIG_LOGS_ENABLED`, `logCollection.enabled` |
 | `@geo:x` works but `geo:x` doesn't | Compare the trace's host with the host in **Infrastructure** that has the tag |
-| Geo filtering stopped after a change | Host detector setting still present; no `k8s.node.name`; new OTel version |
+| Geo filtering stopped after a change | `OTEL_NODE_RESOURCE_DETECTORS` still set; no `k8s.node.name`; new OTel version |
 | Next.js sends nothing, no errors in the pod logs | `[otel] failed to start` in the logs; `node -e 'require("@grpc/grpc-js")'` inside the pod (`Cannot find module` means the package was bundled or partly copied: check `serverExternalPackages`); a stray `next.config.js` next to `next.config.ts` |
 | Next.js logs `14 UNAVAILABLE` | Endpoint uses port 4317 and `OTEL_EXPORTER_OTLP_PROTOCOL=grpc`; the Agent's gRPC receiver is enabled; network policy |
 | Next.js: more detail needed | Set `OTEL_LOG_LEVEL=debug` on the pod |
-
-## References
-
-- [Hostname and tagging](https://docs.datadoghq.com/opentelemetry/config/hostname_tagging/)
-- [OTel hostname mapping](https://docs.datadoghq.com/opentelemetry/mapping/hostname/)
-- [Primary tags](https://docs.datadoghq.com/tracing/guide/setting_primary_tags_to_scope/)
